@@ -1,6 +1,7 @@
 mod config;
 mod formats;
 mod fountain;
+mod instance;
 use sumi_core::live_md;
 mod markdown;
 mod pdf_engine;
@@ -13,9 +14,15 @@ mod watcher;
 
 use gpui_kit::assets::AllAssets;
 use gpui_kit::{
-    AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
+
+type ActiveWindow = Rc<RefCell<Option<(AnyWindowHandle, Entity<ui::SumiApp>)>>>;
+type GuardSlot = Rc<RefCell<Option<instance::InstanceGuard>>>;
 
 fn linkify_vault_dir(
     dir: &std::path::Path,
@@ -73,6 +80,90 @@ fn linkify_vault_dir(
     Ok(())
 }
 
+fn open_sumi_window(
+    initial_targets: Vec<PathBuf>,
+    new_note: bool,
+    active_win: &ActiveWindow,
+    guard_slot: &GuardSlot,
+    cx: &mut App,
+) {
+    let bounds = Bounds::centered(None, size(px(1520.), px(940.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Sumi".into()),
+            ..Default::default()
+        }),
+        app_id: Some("sumi".to_string()),
+        ..Default::default()
+    };
+
+    let aw_close = active_win.clone();
+    let guard_close = guard_slot.clone();
+    let created_entity: Rc<RefCell<Option<Entity<ui::SumiApp>>>> = Rc::new(RefCell::new(None));
+    let created_for_cb = created_entity.clone();
+
+    let res = gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title("Sumi");
+        let app = cx.new(|cx| ui::SumiApp::new(initial_targets.clone(), window, cx));
+        if new_note {
+            app.update(cx, |a, cx| a.open_external_targets(Vec::new(), true, window, cx));
+        }
+
+        let app_close = app.clone();
+        let aw_c = aw_close.clone();
+        let guard_c = guard_close.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            app_close.update(cx, |a, cx| {
+                a.prepare_for_close(window, cx);
+            });
+            *aw_c.borrow_mut() = None;
+            let _ = guard_c.borrow_mut().take();
+            true
+        });
+
+        *created_for_cb.borrow_mut() = Some(app.clone());
+        app
+    });
+
+    match res {
+        Ok((handle, _)) => {
+            if let Some(ent) = created_entity.borrow_mut().take() {
+                *active_win.borrow_mut() = Some((handle, ent));
+            }
+        }
+        Err(err) => {
+            eprintln!("failed to open Sumi window: {err}");
+        }
+    }
+}
+
+fn show_or_open_window(
+    targets: Vec<PathBuf>,
+    new_note: bool,
+    active_win: &ActiveWindow,
+    guard_slot: &GuardSlot,
+    cx: &mut App,
+) {
+    let existing = active_win.borrow().clone();
+    if let Some((handle, app)) = existing {
+        let activated = handle
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                if !targets.is_empty() || new_note {
+                    let t = targets.clone();
+                    app.update(cx, |a, cx| a.open_external_targets(t, new_note, window, cx));
+                }
+            })
+            .is_ok();
+        if activated {
+            return;
+        }
+        *active_win.borrow_mut() = None;
+    }
+    open_sumi_window(targets, new_note, active_win, guard_slot, cx);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--linkify-vault") {
@@ -98,10 +189,30 @@ fn main() {
         return;
     }
 
-    let initial_target = std::env::args_os()
-        .nth(1)
+    let is_quit = args.iter().any(|a| a == "--quit");
+    let is_new_note = args.iter().any(|a| a == "--new-note");
+
+    if is_quit {
+        let _ = instance::send_to_existing_instance(&instance::InstanceRequest::quit());
+        return;
+    }
+
+    let initial_targets: Vec<PathBuf> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
         .map(PathBuf::from)
-        .filter(|p| p.exists());
+        .filter(|p| p.exists())
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+
+    let req = if is_new_note {
+        instance::InstanceRequest::new_note(initial_targets.clone())
+    } else {
+        instance::InstanceRequest::show(initial_targets.clone())
+    };
+    if instance::send_to_existing_instance(&req) {
+        return;
+    }
 
     gpui_kit::application()
         .with_assets(AllAssets)
@@ -111,22 +222,41 @@ fn main() {
             theme::apply_kanagawa_dragon_theme(cx);
             ui::register_keybindings(cx);
 
-            let bounds = Bounds::centered(None, size(px(1520.), px(940.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Sumi".into()),
-                    ..Default::default()
-                }),
-                app_id: Some("sumi".to_string()),
-                ..Default::default()
-            };
+            let (ipc_tx, ipc_rx) = async_channel::unbounded();
+            let guard_slot: GuardSlot = Rc::new(RefCell::new(instance::InstanceGuard::start(ipc_tx)));
+            let active_win: ActiveWindow = Rc::new(RefCell::new(None));
 
-            let arg = initial_target.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                window.set_window_title("Sumi");
-                cx.new(|cx| ui::SumiApp::new(arg.clone(), window, cx))
+            open_sumi_window(
+                initial_targets.clone(),
+                is_new_note,
+                &active_win,
+                &guard_slot,
+                cx,
+            );
+
+            let aw_ipc = active_win.clone();
+            let guard_ipc = guard_slot.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(req) = ipc_rx.recv().await {
+                    let _ = cx.update(|cx| match req.action.as_str() {
+                        "quit" => {
+                            if let Some((handle, app)) = aw_ipc.borrow_mut().take() {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    app.update(cx, |a, cx| a.prepare_for_close(window, cx));
+                                });
+                            }
+                            let _ = guard_ipc.borrow_mut().take();
+                            cx.quit();
+                        }
+                        "new_note" => {
+                            show_or_open_window(req.targets, true, &aw_ipc, &guard_ipc, cx);
+                        }
+                        _ => {
+                            show_or_open_window(req.targets, false, &aw_ipc, &guard_ipc, cx);
+                        }
+                    });
+                }
             })
-            .expect("failed to open Sumi window");
+            .detach();
         });
 }

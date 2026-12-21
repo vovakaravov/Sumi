@@ -407,6 +407,24 @@ pub fn render_pane(
             TabKind::Pdf { .. } => {
                 pdf_view::render_pdf_tab(side, tab, app.zen_mode, cx).into_any_element()
             }
+            TabKind::Lazy { .. } => {
+                let load_idx = pane.active_tab;
+                let app_ent = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    let _ = app_ent.update(cx, |this, cx| {
+                        this.ensure_tab_loaded(side, load_idx, window, cx);
+                    });
+                });
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(hex_color(kd::FG_MUTED))
+                    .child("Loading…")
+                    .into_any_element()
+            }
         },
         None => render_empty_pane(app, side, cx).into_any_element(),
     };

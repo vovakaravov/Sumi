@@ -279,6 +279,9 @@ pub fn render_status_bar(app: &SumiApp, cx: &mut Context<SumiApp>) -> impl IntoE
                     (zoom * 100.0).round() as i32
                 )
             }
+            TabKind::Lazy { file_kind } => {
+                format!("{} · {}", tab.rel_path, file_kind.short_badge())
+            }
         },
         None => format!(
             "Vault: {} files ({} notes)",

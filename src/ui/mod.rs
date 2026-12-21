@@ -525,6 +525,9 @@ pub enum TabKind {
         file_size_bytes: u64,
         modified: Option<std::time::SystemTime>,
     },
+    Lazy {
+        file_kind: FileKind,
+    },
 }
 
 pub struct DocumentTab {
@@ -737,6 +740,7 @@ pub fn tab_badge_and_color(tab: &DocumentTab) -> (&'static str, Hsla) {
         TabKind::Code { badge, .. } => (*badge, hex_color(kd::YELLOW)),
         TabKind::Image { .. } => ("IMG", hex_color(kd::PINK)),
         TabKind::Pdf { .. } => ("PDF", hex_color(kd::RED)),
+        TabKind::Lazy { file_kind } => (file_kind.short_badge(), file_kind_color(*file_kind)),
     }
 }
 
@@ -834,7 +838,11 @@ impl Focusable for SumiApp {
 }
 
 impl SumiApp {
-    pub fn new(initial_target: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_targets: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut config = AppConfig::load();
         if config.workspaces.is_empty() {
             config.workspaces = default_starter_workspaces(config.last_workspace.clone());
@@ -853,19 +861,24 @@ impl SumiApp {
             .and_then(|id| workspaces.iter().position(|w| w.id == id))
             .unwrap_or(0);
 
-        let (active_idx, initial_file) = match initial_target {
-            Some(path) if path.is_file() => {
+        let mut active_idx = saved_idx;
+        let mut initial_files: Vec<PathBuf> = Vec::new();
+        for path in initial_targets {
+            if path.is_file() {
                 let canon_file = fs::canonicalize(&path).unwrap_or(path);
-                let idx = find_workspace_for_path(&config.workspaces, &canon_file)
-                    .unwrap_or(saved_idx);
-                (idx, Some(canon_file))
-            }
-            Some(path) if path.is_dir() => {
+                if initial_files.is_empty() {
+                    active_idx = find_workspace_for_path(&config.workspaces, &canon_file)
+                        .unwrap_or(active_idx);
+                }
+                if !initial_files.contains(&canon_file) {
+                    initial_files.push(canon_file);
+                }
+            } else if path.is_dir() {
                 let canon_dir = fs::canonicalize(&path).unwrap_or(path);
                 if let Some(idx) = workspaces.iter().position(|w| {
                     fs::canonicalize(&w.root).unwrap_or_else(|_| w.root.clone()) == canon_dir
                 }) {
-                    (idx, None)
+                    active_idx = idx;
                 } else {
                     let dir_name = canon_dir
                         .file_name()
@@ -881,11 +894,10 @@ impl SumiApp {
                         WorkspacePreset::Notes,
                     );
                     workspaces.push(WorkspaceSlot::from_config(cfg));
-                    (workspaces.len() - 1, None)
+                    active_idx = workspaces.len() - 1;
                 }
             }
-            _ => (saved_idx, None),
-        };
+        }
 
         let active_slot = &workspaces[active_idx];
         let initial_ws = fs::canonicalize(&active_slot.root)
@@ -957,8 +969,10 @@ impl SumiApp {
 
         window.set_window_title(&ws_title);
         app.hydrate_active_workspace_tabs(window, cx);
-        if let Some(file_path) = initial_file {
-            app.open_file(file_path, PaneSide::Left, window, cx);
+        if !initial_files.is_empty() {
+            for file_path in initial_files {
+                app.open_file(file_path, PaneSide::Left, window, cx);
+            }
         } else {
             app.persist_workspaces();
         }
@@ -1089,6 +1103,89 @@ impl SumiApp {
         let _ = self.config.save();
     }
 
+    pub fn prepare_for_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.autosave {
+            self.save_all_tabs(window, cx);
+        }
+        self.persist_workspaces();
+    }
+
+    pub fn open_external_targets(
+        &mut self,
+        targets: Vec<PathBuf>,
+        new_note: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in targets {
+            if path.is_file() {
+                self.open_file(path, PaneSide::Left, window, cx);
+            } else if path.is_dir() {
+                self.open_workspace(path, cx);
+            }
+        }
+        if new_note {
+            let entity = cx.entity();
+            let dir = self.workspace_root.clone();
+            modals::open_new_item_dialog(entity, dir, NewItemTemplate::File, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn build_lazy_tab(&self, path: &Path) -> DocumentTab {
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled")
+            .to_string();
+        let rel_path = path
+            .strip_prefix(&self.workspace_root)
+            .ok()
+            .map(|r| r.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string_lossy().to_string());
+        let file_kind = detect_file_kind(path);
+        DocumentTab {
+            id: next_tab_id(),
+            path: path.to_path_buf(),
+            title,
+            rel_path,
+            dirty: false,
+            last_saved: None,
+            kind: TabKind::Lazy { file_kind },
+        }
+    }
+
+    pub fn ensure_tab_loaded(
+        &mut self,
+        side: PaneSide,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, old_id)) = self.pane(side).and_then(|p| {
+            let tab = p.tabs.get(tab_idx)?;
+            matches!(tab.kind, TabKind::Lazy { .. }).then(|| (tab.path.clone(), tab.id))
+        }) else {
+            return;
+        };
+        match self.build_document_tab(&path, side, window, cx) {
+            Ok(mut loaded) => {
+                loaded.id = old_id;
+                if let Some(slot) = self.pane_mut(side).and_then(|p| p.tabs.get_mut(tab_idx)) {
+                    *slot = loaded;
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.toast_err(format!("Failed to open {}: {err}", path.display()), window, cx);
+            }
+        }
+    }
+
     fn hydrate_active_workspace_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (left_tabs, left_active, right_tabs, right_active, split_open) = {
             let slot = &mut self.workspaces[self.active_workspace];
@@ -1102,13 +1199,30 @@ impl SumiApp {
             )
         };
 
-        for p in left_tabs {
-            if p.is_file() {
-                self.open_file_inner(p, PaneSide::Left, false, false, window, cx);
+        let mut seen_left = HashSet::new();
+        let mut mapped_left_active = left_active;
+        for (orig_idx, p) in left_tabs.into_iter().enumerate() {
+            if !p.is_file() {
+                continue;
             }
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            if !seen_left.insert(canon.clone()) {
+                if orig_idx == left_active
+                    && let Some(existing) = self.left_pane.tabs.iter().position(|t| t.path == canon)
+                {
+                    mapped_left_active = existing;
+                }
+                continue;
+            }
+            if orig_idx == left_active {
+                mapped_left_active = self.left_pane.tabs.len();
+            }
+            self.left_pane.tabs.push(self.build_lazy_tab(&canon));
         }
         if !self.left_pane.tabs.is_empty() {
-            self.left_pane.active_tab = left_active.min(self.left_pane.tabs.len() - 1);
+            self.left_pane.active_tab = mapped_left_active.min(self.left_pane.tabs.len() - 1);
+            let active_idx = self.left_pane.active_tab;
+            self.ensure_tab_loaded(PaneSide::Left, active_idx, window, cx);
             if let Some(active_path) = self.left_pane.active().map(|t| t.path.clone()) {
                 self.nav_history.push(PaneSide::Left, active_path);
             }
@@ -1116,16 +1230,46 @@ impl SumiApp {
 
         if split_open || !right_tabs.is_empty() {
             self.ensure_right_pane();
-            for p in right_tabs {
-                if p.is_file() {
-                    self.open_file_inner(p, PaneSide::Right, false, false, window, cx);
+            let mut seen_right = HashSet::new();
+            let mut mapped_right_active = right_active;
+            let mut right_stubs = Vec::new();
+            for (orig_idx, p) in right_tabs.into_iter().enumerate() {
+                if !p.is_file() {
+                    continue;
+                }
+                let canon = fs::canonicalize(&p).unwrap_or(p);
+                if !seen_right.insert(canon.clone()) {
+                    if orig_idx == right_active
+                        && let Some(existing) = right_stubs.iter().position(|t: &DocumentTab| t.path == canon)
+                    {
+                        mapped_right_active = existing;
+                    }
+                    continue;
+                }
+                if orig_idx == right_active {
+                    mapped_right_active = right_stubs.len();
+                }
+                right_stubs.push(self.build_lazy_tab(&canon));
+            }
+            if let Some(rp) = &mut self.right_pane {
+                rp.tabs = right_stubs;
+                if !rp.tabs.is_empty() {
+                    rp.active_tab = mapped_right_active.min(rp.tabs.len() - 1);
                 }
             }
-            if let Some(rp) = &mut self.right_pane
-                && !rp.tabs.is_empty()
+            if let Some(active_idx) = self
+                .right_pane
+                .as_ref()
+                .filter(|p| !p.tabs.is_empty())
+                .map(|p| p.active_tab)
             {
-                rp.active_tab = right_active.min(rp.tabs.len() - 1);
-                if let Some(active_path) = rp.active().map(|t| t.path.clone()) {
+                self.ensure_tab_loaded(PaneSide::Right, active_idx, window, cx);
+                if let Some(active_path) = self
+                    .right_pane
+                    .as_ref()
+                    .and_then(|p| p.active())
+                    .map(|t| t.path.clone())
+                {
                     self.nav_history.push(PaneSide::Right, active_path);
                 }
             }
@@ -1602,6 +1746,7 @@ impl SumiApp {
             && let Some(existing) = pane.tabs.iter().position(|t| t.path == canon)
         {
             pane.active_tab = existing;
+            self.ensure_tab_loaded(target_pane, existing, window, cx);
             if record_history {
                 self.nav_history.push(target_pane, canon);
             }
@@ -1659,6 +1804,7 @@ impl SumiApp {
         if let Some(path) = path {
             self.nav_history.push(side, path);
         }
+        self.ensure_tab_loaded(side, tab_idx, window, cx);
         self.persist_workspaces();
         self.focus_tab_widget(side, tab_idx, window, cx);
         cx.notify();
@@ -1778,7 +1924,10 @@ impl SumiApp {
             TabKind::Spreadsheet { grid_focus, .. } => {
                 grid_focus.focus(window, cx);
             }
-            TabKind::Image { .. } | TabKind::Pdf { .. } | TabKind::Office { .. } => {}
+            TabKind::Image { .. }
+            | TabKind::Pdf { .. }
+            | TabKind::Office { .. }
+            | TabKind::Lazy { .. } => {}
         }
     }
 
@@ -3055,7 +3204,8 @@ impl SumiApp {
                 | TabKind::Archive { .. }
                 | TabKind::Audio { .. }
                 | TabKind::Font { .. }
-                | TabKind::Binary { .. } => Ok(()),
+                | TabKind::Binary { .. }
+                | TabKind::Lazy { .. } => Ok(()),
             }
         };
 
@@ -4117,7 +4267,8 @@ impl SumiApp {
             TabKind::Image { .. }
             | TabKind::Pdf { .. }
             | TabKind::Audio { .. }
-            | TabKind::Model3d { .. } => FindAction::None,
+            | TabKind::Model3d { .. }
+            | TabKind::Lazy { .. } => FindAction::None,
         };
 
         match action {
