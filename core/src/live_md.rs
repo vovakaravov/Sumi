@@ -2967,7 +2967,7 @@ impl LiveDocBuffer {
         self.replace_range(self.head..target, "", EditKind::Delete);
     }
 
-    pub fn indent_lines(&mut self, outdent: bool) {
+    fn selected_line_range(&self) -> (usize, usize) {
         let sel = self.selection_range();
         let first_li = self.line_index_for_byte(sel.start);
         let last_li = if sel.end > sel.start
@@ -2981,6 +2981,11 @@ impl LiveDocBuffer {
             self.line_index_for_byte(sel.end)
         }
         .max(first_li);
+        (first_li, last_li)
+    }
+
+    pub fn indent_lines(&mut self, outdent: bool) {
+        let (first_li, last_li) = self.selected_line_range();
 
         if first_li == last_li && !self.has_selection() {
             let line = self.line_str(first_li);
@@ -3091,6 +3096,17 @@ impl LiveDocBuffer {
     pub fn toggle_wrap(&mut self, marker: &str) {
         let sel = self.selection_range();
         let mlen = marker.len();
+
+        // Multi-line selection handling.
+        if self.has_selection() && self.text[sel.clone()].contains('\n') {
+            if marker == "`" {
+                self.toggle_fenced_code_block();
+                return;
+            }
+            self.toggle_wrap_multiline(marker);
+            return;
+        }
+
         if sel.start >= mlen
             && sel.end + mlen <= self.text.len()
             && &self.text[sel.start - mlen..sel.start] == marker
@@ -3114,6 +3130,118 @@ impl LiveDocBuffer {
             self.replace_range(self.head..self.head, &paired, EditKind::Atomic);
             self.set_cursor(caret, false);
         }
+    }
+
+    fn toggle_fenced_code_block(&mut self) {
+        let (first_li, last_li) = self.selected_line_range();
+        if first_li >= self.lines.len() || last_li >= self.lines.len() {
+            return;
+        }
+        let block_start = self.lines[first_li].byte_start;
+        let block_end = self.lines[last_li].byte_end;
+        let block = self.text[block_start..block_end].to_string();
+
+        // Case 1: Selection itself begins and ends with ``` fence lines.
+        if first_li < last_li
+            && self.line_str(first_li).trim_start().starts_with("```")
+            && self.line_str(last_li).trim_start().starts_with("```")
+        {
+            let inner_start = self.lines[first_li + 1].byte_start;
+            let inner_end = self.lines[last_li - 1].byte_end;
+            let inner = if first_li + 1 <= last_li - 1 {
+                self.text[inner_start..inner_end].to_string()
+            } else {
+                String::new()
+            };
+            let new_end = block_start + inner.len();
+            self.replace_range(block_start..block_end, &inner, EditKind::Atomic);
+            self.set_selection(block_start, new_end);
+            return;
+        }
+
+        // Case 2: Immediately wrapped by ``` fence lines outside the selection.
+        if first_li > 0
+            && last_li + 1 < self.lines.len()
+            && self.line_str(first_li - 1).trim_start().starts_with("```")
+            && self.line_str(last_li + 1).trim_start().starts_with("```")
+        {
+            let outer_start = self.lines[first_li - 1].byte_start;
+            let outer_end = self.lines[last_li + 1].byte_end;
+            let new_end = outer_start + block.len();
+            self.replace_range(outer_start..outer_end, &block, EditKind::Atomic);
+            self.set_selection(outer_start, new_end);
+            return;
+        }
+
+        // Otherwise wrap the selected lines in a fenced code block.
+        let wrapped = format!("```\n{block}\n```");
+        let new_end = block_start + wrapped.len();
+        self.replace_range(block_start..block_end, &wrapped, EditKind::Atomic);
+        self.set_selection(block_start, new_end);
+    }
+
+    fn toggle_wrap_multiline(&mut self, marker: &str) {
+        let (first_li, last_li) = self.selected_line_range();
+        if first_li >= self.lines.len() || last_li >= self.lines.len() {
+            return;
+        }
+        let mlen = marker.len();
+        let line_is_wrapped = |line: &str| -> bool {
+            let start = inline_content_start(line);
+            let content = line[start..].trim_end();
+            content.len() >= mlen * 2
+                && content.starts_with(marker)
+                && content.ends_with(marker)
+        };
+        let has_content = |line: &str| -> bool {
+            let start = inline_content_start(line);
+            !line[start..].trim().is_empty()
+        };
+
+        let any_content = (first_li..=last_li).any(|li| has_content(self.line_str(li)));
+        if !any_content {
+            return;
+        }
+        let all_wrapped = (first_li..=last_li)
+            .filter(|&li| has_content(self.line_str(li)))
+            .all(|li| line_is_wrapped(self.line_str(li)));
+
+        let block_start = self.lines[first_li].byte_start;
+        let block_end = self.lines[last_li].byte_end;
+        let mut rebuilt = String::new();
+        for li in first_li..=last_li {
+            if li > first_li {
+                rebuilt.push('\n');
+            }
+            let line = self.line_str(li);
+            if !has_content(line) {
+                rebuilt.push_str(line);
+                continue;
+            }
+            let start = inline_content_start(line);
+            let prefix = &line[..start];
+            let content = &line[start..];
+            let trimmed_end = content.trim_end();
+            let trailing_ws = &content[trimmed_end.len()..];
+
+            if all_wrapped {
+                let inner = &trimmed_end[mlen..trimmed_end.len() - mlen];
+                rebuilt.push_str(prefix);
+                rebuilt.push_str(inner);
+                rebuilt.push_str(trailing_ws);
+            } else if line_is_wrapped(line) {
+                rebuilt.push_str(line);
+            } else {
+                rebuilt.push_str(prefix);
+                rebuilt.push_str(marker);
+                rebuilt.push_str(trimmed_end);
+                rebuilt.push_str(marker);
+                rebuilt.push_str(trailing_ws);
+            }
+        }
+        let new_end = block_start + rebuilt.len();
+        self.replace_range(block_start..block_end, &rebuilt, EditKind::Atomic);
+        self.set_selection(block_start, new_end);
     }
 
     pub fn insert_or_wrap_link(&mut self) {
@@ -3177,9 +3305,9 @@ impl LiveDocBuffer {
                 true
             }
             MarkdownFormatAction::Heading => self.cycle_heading_prefix(),
-            MarkdownFormatAction::Checkbox => self.toggle_line_prefix("- [ ] "),
-            MarkdownFormatAction::Bullet => self.toggle_line_prefix("- "),
-            MarkdownFormatAction::Quote => self.toggle_line_prefix("> "),
+            MarkdownFormatAction::Checkbox => self.toggle_checkbox_prefix(),
+            MarkdownFormatAction::Bullet => self.toggle_bullet_prefix(),
+            MarkdownFormatAction::Quote => self.toggle_quote_prefix(),
             MarkdownFormatAction::Wikilink => {
                 let sel = self.selection_range();
                 if self.has_selection() {
@@ -3203,68 +3331,288 @@ impl LiveDocBuffer {
         }
     }
 
-    fn cycle_heading_prefix(&mut self) -> bool {
-        let li = self.line_index_for_byte(self.head);
-        let Some(dl) = self.lines.get(li).cloned() else {
-            return false;
-        };
-        let raw_line = &self.text[dl.byte_start..dl.byte_end];
-        let trimmed = raw_line.trim_start();
-        let ws_len = raw_line.len() - trimmed.len();
-        let existing_hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        let has_heading = existing_hashes > 0 && trimmed[existing_hashes..].starts_with(' ');
-
-        let caret_local = self.head.saturating_sub(dl.byte_start);
-        if has_heading {
-            let prefix_end = dl.byte_start + ws_len + existing_hashes + 1;
-            if existing_hashes < 3 {
-                // Promote # -> ## or ## -> ###
-                self.replace_range(
-                    dl.byte_start + ws_len..dl.byte_start + ws_len,
-                    "#",
-                    EditKind::Atomic,
-                );
-                let new_head = (dl.byte_start + caret_local + 1).min(self.text.len());
-                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
-            } else {
-                // Cycle off after ###
-                let del_len = prefix_end - (dl.byte_start + ws_len);
-                self.replace_range(dl.byte_start + ws_len..prefix_end, "", EditKind::Atomic);
-                let new_local = caret_local.saturating_sub(del_len);
-                let new_head = (dl.byte_start + new_local).min(self.text.len());
-                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
-            }
-        } else {
-            let add_at = dl.byte_start + ws_len;
-            self.replace_range(add_at..add_at, "## ", EditKind::Atomic);
-            let new_head = (dl.byte_start + caret_local + 3).min(self.text.len());
-            self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+    fn target_lines_in_selection(&self) -> Option<(usize, usize, bool)> {
+        let (first_li, last_li) = self.selected_line_range();
+        if first_li >= self.lines.len() || last_li >= self.lines.len() {
+            return None;
         }
+        let has_non_blank = (first_li..=last_li).any(|li| !self.line_str(li).trim().is_empty());
+        Some((first_li, last_li, has_non_blank))
+    }
+
+    fn apply_multiline_line_transform<F>(&mut self, first_li: usize, last_li: usize, mut f: F) -> bool
+    where
+        F: FnMut(&str) -> String,
+    {
+        let block_start = self.lines[first_li].byte_start;
+        let block_end = self.lines[last_li].byte_end;
+        let mut rebuilt = String::new();
+        for li in first_li..=last_li {
+            if li > first_li {
+                rebuilt.push('\n');
+            }
+            rebuilt.push_str(&f(self.line_str(li)));
+        }
+        if rebuilt == self.text[block_start..block_end] {
+            return false;
+        }
+        let new_end = block_start + rebuilt.len();
+        self.replace_range(block_start..block_end, &rebuilt, EditKind::Atomic);
+        self.set_selection(block_start, new_end);
         true
     }
 
-    fn toggle_line_prefix(&mut self, prefix: &str) -> bool {
-        let li = self.line_index_for_byte(self.head);
-        let Some(dl) = self.lines.get(li).cloned() else {
+    fn cycle_heading_prefix(&mut self) -> bool {
+        let Some((first_li, last_li, has_non_blank)) = self.target_lines_in_selection() else {
             return false;
         };
-        let raw_line = &self.text[dl.byte_start..dl.byte_end];
-        let ws_len = raw_line.len() - raw_line.trim_start().len();
-        let after_ws = &raw_line[ws_len..];
-        let caret_local = self.head.saturating_sub(dl.byte_start);
-        let start = dl.byte_start + ws_len;
-
-        if after_ws.starts_with(prefix) {
-            self.replace_range(start..start + prefix.len(), "", EditKind::Atomic);
-            let new_local = caret_local.saturating_sub(prefix.len());
-            let new_head = (dl.byte_start + new_local).min(self.text.len());
-            self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
-        } else {
-            self.replace_range(start..start, prefix, EditKind::Atomic);
-            let new_head = (dl.byte_start + caret_local + prefix.len()).min(self.text.len());
-            self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+        if first_li == last_li {
+            let dl = self.lines[first_li].clone();
+            let raw_line = &self.text[dl.byte_start..dl.byte_end];
+            let (ws, after_ws) = split_leading_ws(raw_line);
+            let ws_len = ws.len();
+            let caret_local = self.head.saturating_sub(dl.byte_start);
+            if let Some((existing_hashes, prefix_len)) = heading_prefix_info(after_ws) {
+                let prefix_end = dl.byte_start + ws_len + prefix_len;
+                if existing_hashes < 3 {
+                    self.replace_range(
+                        dl.byte_start + ws_len..dl.byte_start + ws_len,
+                        "#",
+                        EditKind::Atomic,
+                    );
+                    let new_head = (dl.byte_start + caret_local + 1).min(self.text.len());
+                    self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+                } else {
+                    let del_len = prefix_end - (dl.byte_start + ws_len);
+                    self.replace_range(dl.byte_start + ws_len..prefix_end, "", EditKind::Atomic);
+                    let new_local = caret_local.saturating_sub(del_len);
+                    let new_head = (dl.byte_start + new_local).min(self.text.len());
+                    self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+                }
+            } else {
+                let add_at = dl.byte_start + ws_len;
+                self.replace_range(add_at..add_at, "## ", EditKind::Atomic);
+                let new_head = (dl.byte_start + caret_local + 3).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            }
+            return true;
         }
-        true
+
+        let is_target = |line: &str| !has_non_blank || !line.trim().is_empty();
+        let all_strip = (first_li..=last_li)
+            .filter(|&li| is_target(self.line_str(li)))
+            .all(|li| {
+                let (_, after_ws) = split_leading_ws(self.line_str(li));
+                heading_prefix_info(after_ws).is_some_and(|(h, _)| h >= 3)
+            });
+        let all_promote = !all_strip
+            && (first_li..=last_li)
+                .filter(|&li| is_target(self.line_str(li)))
+                .all(|li| {
+                    let (_, after_ws) = split_leading_ws(self.line_str(li));
+                    heading_prefix_info(after_ws).is_some_and(|(h, _)| (1..=2).contains(&h))
+                });
+
+        self.apply_multiline_line_transform(first_li, last_li, |line| {
+            if !is_target(line) {
+                return line.to_string();
+            }
+            let (ws, after_ws) = split_leading_ws(line);
+            if all_strip {
+                if let Some((_, plen)) = heading_prefix_info(after_ws) {
+                    format!("{ws}{}", &after_ws[plen..])
+                } else {
+                    line.to_string()
+                }
+            } else if all_promote {
+                format!("{ws}#{after_ws}")
+            } else if let Some((_, plen)) = heading_prefix_info(after_ws) {
+                format!("{ws}## {}", &after_ws[plen..])
+            } else {
+                format!("{ws}## {after_ws}")
+            }
+        })
+    }
+
+    fn toggle_checkbox_prefix(&mut self) -> bool {
+        let Some((first_li, last_li, has_non_blank)) = self.target_lines_in_selection() else {
+            return false;
+        };
+        if first_li == last_li {
+            let dl = self.lines[first_li].clone();
+            let raw_line = &self.text[dl.byte_start..dl.byte_end];
+            let (ws, after_ws) = split_leading_ws(raw_line);
+            let ws_len = ws.len();
+            let caret_local = self.head.saturating_sub(dl.byte_start);
+            let start = dl.byte_start + ws_len;
+            if let Some(plen) = checkbox_prefix_len(after_ws) {
+                self.replace_range(start..start + plen, "", EditKind::Atomic);
+                let new_local = caret_local.saturating_sub(plen);
+                let new_head = (dl.byte_start + new_local).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            } else if let Some(plen) = plain_bullet_prefix_len(after_ws)
+                .or_else(|| ordered_list_prefix_len(after_ws))
+            {
+                let replacement = "- [ ] ";
+                self.replace_range(start..start + plen, replacement, EditKind::Atomic);
+                let delta = replacement.len() as isize - plen as isize;
+                let new_local = (caret_local as isize + delta).max(ws_len as isize) as usize;
+                let new_head = (dl.byte_start + new_local).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            } else {
+                let replacement = "- [ ] ";
+                self.replace_range(start..start, replacement, EditKind::Atomic);
+                let new_head = (dl.byte_start + caret_local + replacement.len()).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            }
+            return true;
+        }
+
+        let is_target = |line: &str| !has_non_blank || !line.trim().is_empty();
+        let all_checked_or_unchecked = (first_li..=last_li)
+            .filter(|&li| is_target(self.line_str(li)))
+            .all(|li| {
+                let (_, after_ws) = split_leading_ws(self.line_str(li));
+                checkbox_prefix_len(after_ws).is_some()
+            });
+
+        self.apply_multiline_line_transform(first_li, last_li, |line| {
+            if !is_target(line) {
+                return line.to_string();
+            }
+            let (ws, after_ws) = split_leading_ws(line);
+            if all_checked_or_unchecked {
+                if let Some(plen) = checkbox_prefix_len(after_ws) {
+                    format!("{ws}{}", &after_ws[plen..])
+                } else {
+                    line.to_string()
+                }
+            } else if checkbox_prefix_len(after_ws).is_some() {
+                line.to_string()
+            } else if let Some(plen) = plain_bullet_prefix_len(after_ws)
+                .or_else(|| ordered_list_prefix_len(after_ws))
+            {
+                format!("{ws}- [ ] {}", &after_ws[plen..])
+            } else {
+                format!("{ws}- [ ] {after_ws}")
+            }
+        })
+    }
+
+    fn toggle_bullet_prefix(&mut self) -> bool {
+        let Some((first_li, last_li, has_non_blank)) = self.target_lines_in_selection() else {
+            return false;
+        };
+        if first_li == last_li {
+            let dl = self.lines[first_li].clone();
+            let raw_line = &self.text[dl.byte_start..dl.byte_end];
+            let (ws, after_ws) = split_leading_ws(raw_line);
+            let ws_len = ws.len();
+            let caret_local = self.head.saturating_sub(dl.byte_start);
+            let start = dl.byte_start + ws_len;
+            if let Some(plen) = plain_bullet_prefix_len(after_ws) {
+                self.replace_range(start..start + plen, "", EditKind::Atomic);
+                let new_local = caret_local.saturating_sub(plen);
+                let new_head = (dl.byte_start + new_local).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            } else if let Some(plen) =
+                checkbox_prefix_len(after_ws).or_else(|| ordered_list_prefix_len(after_ws))
+            {
+                let replacement = "- ";
+                self.replace_range(start..start + plen, replacement, EditKind::Atomic);
+                let delta = replacement.len() as isize - plen as isize;
+                let new_local = (caret_local as isize + delta).max(ws_len as isize) as usize;
+                let new_head = (dl.byte_start + new_local).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            } else {
+                let replacement = "- ";
+                self.replace_range(start..start, replacement, EditKind::Atomic);
+                let new_head = (dl.byte_start + caret_local + replacement.len()).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            }
+            return true;
+        }
+
+        let is_target = |line: &str| !has_non_blank || !line.trim().is_empty();
+        let all_bullets = (first_li..=last_li)
+            .filter(|&li| is_target(self.line_str(li)))
+            .all(|li| {
+                let (_, after_ws) = split_leading_ws(self.line_str(li));
+                plain_bullet_prefix_len(after_ws).is_some()
+            });
+
+        self.apply_multiline_line_transform(first_li, last_li, |line| {
+            if !is_target(line) {
+                return line.to_string();
+            }
+            let (ws, after_ws) = split_leading_ws(line);
+            if all_bullets {
+                if let Some(plen) = plain_bullet_prefix_len(after_ws) {
+                    format!("{ws}{}", &after_ws[plen..])
+                } else {
+                    line.to_string()
+                }
+            } else if plain_bullet_prefix_len(after_ws).is_some() {
+                line.to_string()
+            } else if let Some(plen) =
+                checkbox_prefix_len(after_ws).or_else(|| ordered_list_prefix_len(after_ws))
+            {
+                format!("{ws}- {}", &after_ws[plen..])
+            } else {
+                format!("{ws}- {after_ws}")
+            }
+        })
+    }
+
+    fn toggle_quote_prefix(&mut self) -> bool {
+        let Some((first_li, last_li, has_non_blank)) = self.target_lines_in_selection() else {
+            return false;
+        };
+        if first_li == last_li {
+            let dl = self.lines[first_li].clone();
+            let raw_line = &self.text[dl.byte_start..dl.byte_end];
+            let (ws, after_ws) = split_leading_ws(raw_line);
+            let ws_len = ws.len();
+            let caret_local = self.head.saturating_sub(dl.byte_start);
+            let start = dl.byte_start + ws_len;
+            if after_ws.starts_with("> ") {
+                self.replace_range(start..start + 2, "", EditKind::Atomic);
+                let new_local = caret_local.saturating_sub(2);
+                let new_head = (dl.byte_start + new_local).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            } else {
+                self.replace_range(start..start, "> ", EditKind::Atomic);
+                let new_head = (dl.byte_start + caret_local + 2).min(self.text.len());
+                self.set_cursor(clamp_char_boundary(&self.text, new_head), false);
+            }
+            return true;
+        }
+
+        let is_target = |line: &str| !has_non_blank || !line.trim().is_empty();
+        let all_quoted = (first_li..=last_li)
+            .filter(|&li| is_target(self.line_str(li)))
+            .all(|li| {
+                let (_, after_ws) = split_leading_ws(self.line_str(li));
+                after_ws.starts_with("> ")
+            });
+
+        self.apply_multiline_line_transform(first_li, last_li, |line| {
+            if !is_target(line) {
+                return line.to_string();
+            }
+            let (ws, after_ws) = split_leading_ws(line);
+            if all_quoted {
+                if let Some(rest) = after_ws.strip_prefix("> ") {
+                    format!("{ws}{rest}")
+                } else {
+                    line.to_string()
+                }
+            } else if after_ws.starts_with("> ") {
+                line.to_string()
+            } else {
+                format!("{ws}> {after_ws}")
+            }
+        })
     }
 
     pub fn table_column_count(&self, start_li: usize, end_li: usize) -> usize {
@@ -4171,6 +4519,77 @@ pub fn estimate_line_height(raw_line: &str, ctx: &LineBlockContext, col_width: f
     }
 }
 
+fn split_leading_ws(line: &str) -> (&str, &str) {
+    let trimmed = line.trim_start();
+    let ws_len = line.len() - trimmed.len();
+    (&line[..ws_len], trimmed)
+}
+
+fn checkbox_prefix_len(after_ws: &str) -> Option<usize> {
+    if after_ws.starts_with("- [ ] ")
+        || after_ws.starts_with("- [x] ")
+        || after_ws.starts_with("- [X] ")
+    {
+        Some(6)
+    } else {
+        None
+    }
+}
+
+fn plain_bullet_prefix_len(after_ws: &str) -> Option<usize> {
+    if checkbox_prefix_len(after_ws).is_some() {
+        return None;
+    }
+    if after_ws.starts_with("- ") || after_ws.starts_with("* ") || after_ws.starts_with("+ ") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn ordered_list_prefix_len(after_ws: &str) -> Option<usize> {
+    let digits = after_ws.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && after_ws[digits..].starts_with(". ") {
+        Some(digits + 2)
+    } else {
+        None
+    }
+}
+
+fn heading_prefix_info(after_ws: &str) -> Option<(usize, usize)> {
+    let hashes = after_ws.bytes().take_while(|&b| b == b'#').count();
+    if hashes > 0 && after_ws[hashes..].starts_with(' ') {
+        Some((hashes, hashes + 1))
+    } else {
+        None
+    }
+}
+
+fn inline_content_start(line: &str) -> usize {
+    let mut offset = 0usize;
+    loop {
+        let (ws, after_ws) = split_leading_ws(&line[offset..]);
+        offset += ws.len();
+        if let Some(rest) = after_ws.strip_prefix("> ") {
+            offset = line.len() - rest.len();
+            continue;
+        }
+        if let Some((_, plen)) = heading_prefix_info(after_ws) {
+            offset += plen;
+            break;
+        }
+        if let Some(plen) = checkbox_prefix_len(after_ws)
+            .or_else(|| plain_bullet_prefix_len(after_ws))
+            .or_else(|| ordered_list_prefix_len(after_ws))
+        {
+            offset += plen;
+            break;
+        }
+        break;
+    }
+    offset
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4732,6 +5151,73 @@ mod tests {
         assert!(proj.spans.iter().any(|s| s.style.bold && s.style.italic));
         assert!(proj.spans.iter().any(|s| s.style.strikethrough && !s.style.bold));
         assert!(proj.spans.iter().any(|s| s.style.strikethrough && s.style.bold));
+    }
+
+    #[test]
+    fn mobile_format_multiline_checkbox_bullet_quote_heading_and_wrap() {
+        // Multi-line checkbox with blank separator line, trailing newline, toggle off, and single-step undo.
+        let mut buf = LiveDocBuffer::new("Milk\n\nBread\nEggs\n".to_string(), false);
+        let len = buf.text.len();
+        buf.set_selection(0, len);
+        assert!(buf.apply_mobile_format(MarkdownFormatAction::Checkbox));
+        assert_eq!(buf.text, "- [ ] Milk\n\n- [ ] Bread\n- [ ] Eggs\n");
+
+        // Toggle off all checkboxes.
+        assert!(buf.apply_mobile_format(MarkdownFormatAction::Checkbox));
+        assert_eq!(buf.text, "Milk\n\nBread\nEggs\n");
+
+        // Single undo restores the checked list in one step.
+        assert!(buf.undo());
+        assert_eq!(buf.text, "- [ ] Milk\n\n- [ ] Bread\n- [ ] Eggs\n");
+
+        // Convert checked/unchecked mix -> all checkboxes off, and bullet <-> checkbox cleanly.
+        let mut mix = LiveDocBuffer::new("- One\n- [x] Two\nThree".to_string(), false);
+        let mlen = mix.text.len();
+        mix.set_selection(0, mlen);
+        assert!(mix.apply_mobile_format(MarkdownFormatAction::Checkbox));
+        assert_eq!(mix.text, "- [ ] One\n- [x] Two\n- [ ] Three");
+        assert!(mix.apply_mobile_format(MarkdownFormatAction::Bullet));
+        assert_eq!(mix.text, "- One\n- Two\n- Three");
+        assert!(mix.apply_mobile_format(MarkdownFormatAction::Bullet));
+        assert_eq!(mix.text, "One\nTwo\nThree");
+
+        // Multi-line quote toggle.
+        let mut qt = LiveDocBuffer::new("Alpha\n\n> Beta\nGamma".to_string(), false);
+        let qlen = qt.text.len();
+        qt.set_selection(0, qlen);
+        assert!(qt.apply_mobile_format(MarkdownFormatAction::Quote));
+        assert_eq!(qt.text, "> Alpha\n\n> Beta\n> Gamma");
+        assert!(qt.apply_mobile_format(MarkdownFormatAction::Quote));
+        assert_eq!(qt.text, "Alpha\n\nBeta\nGamma");
+
+        // Multi-line heading cycle: normalize -> ##, promote -> ###, strip.
+        let mut hd = LiveDocBuffer::new("# First\nSecond".to_string(), false);
+        let hlen = hd.text.len();
+        hd.set_selection(0, hlen);
+        assert!(hd.apply_mobile_format(MarkdownFormatAction::Heading));
+        assert_eq!(hd.text, "## First\n## Second");
+        assert!(hd.apply_mobile_format(MarkdownFormatAction::Heading));
+        assert_eq!(hd.text, "### First\n### Second");
+        assert!(hd.apply_mobile_format(MarkdownFormatAction::Heading));
+        assert_eq!(hd.text, "First\nSecond");
+
+        // Multi-line Bold preserves list markers and toggles cleanly.
+        let mut bd = LiveDocBuffer::new("- [ ] Buy milk\n\n- Walk dog".to_string(), false);
+        let blen = bd.text.len();
+        bd.set_selection(0, blen);
+        assert!(bd.apply_mobile_format(MarkdownFormatAction::Bold));
+        assert_eq!(bd.text, "- [ ] **Buy milk**\n\n- **Walk dog**");
+        assert!(bd.apply_mobile_format(MarkdownFormatAction::Bold));
+        assert_eq!(bd.text, "- [ ] Buy milk\n\n- Walk dog");
+
+        // Multi-line Code toggles fenced code block.
+        let mut cd = LiveDocBuffer::new("let a = 1;\nlet b = 2;".to_string(), false);
+        let clen = cd.text.len();
+        cd.set_selection(0, clen);
+        assert!(cd.apply_mobile_format(MarkdownFormatAction::Code));
+        assert_eq!(cd.text, "```\nlet a = 1;\nlet b = 2;\n```");
+        assert!(cd.apply_mobile_format(MarkdownFormatAction::Code));
+        assert_eq!(cd.text, "let a = 1;\nlet b = 2;");
     }
 
     #[test]
